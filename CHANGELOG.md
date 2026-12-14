@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.5.1 (2026-12-14)
 
 - Require Go 1.26.12 (`go 1.26.12` in `go.mod`; release image builder `golang:1.26.12-bookworm`). Official `golang:*` images run with `GOTOOLCHAIN=local`, so downstream source builds need a Go 1.26.12+ builder image.
 - Go 1.25/1.26 runtime defaults now apply through the `go` line: container-aware `GOMAXPROCS`, no SHA-1 signatures in TLS 1.2 (`tlssha1=0`), hybrid ML-KEM key shares (`tlssecpmlkem=1`) and strict colon checks in `http`/`https` URLs (`urlstrictcolons`), so a malformed `-rpc-url` such as `http://::1:8232` is rejected.
