@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Require Go 1.26.12 (`go 1.26.12` in `go.mod`; release image builder `golang:1.26.12-bookworm`). Official `golang:*` images run with `GOTOOLCHAIN=local`, so downstream source builds need a Go 1.26.12+ builder image.
+- Go 1.25/1.26 runtime defaults now apply through the `go` line: container-aware `GOMAXPROCS`, no SHA-1 signatures in TLS 1.2 (`tlssha1=0`), hybrid ML-KEM key shares (`tlssecpmlkem=1`) and strict colon checks in `http`/`https` URLs (`urlstrictcolons`), so a malformed `-rpc-url` such as `http://::1:8232` is rejected.
+- macOS release binaries now target macOS 12 or later (`MACOSX_DEPLOYMENT_TARGET=12.0`), the minimum for Go 1.25+.
+- Upgrade dependencies with security fixes: `github.com/jackc/pgx/v5` v5.13.0, `golang.org/x/text` v0.45.0, `github.com/rabbitmq/amqp091-go` v1.17.0 and `github.com/klauspost/compress` v1.21.0.
+- PostgreSQL behaviour changes for operators (`pgx/v5` 5.8 to 5.13):
+  - DSNs are parsed exactly like libpq: userinfo ends at the first `@`, a backslash escapes the next character in keyword/value strings, the last duplicate parameter wins, multi-host ports are positional, and IPv6 hosts must be bracketed. Pass passwords through `PGPASSWORD` or percent-encode them.
+  - `SCRAM-SHA-256-PLUS` is used over TLS under the default `channel_binding=prefer`.
+  - `sslcert` and `sslkey` are re-read on every TLS handshake, so the files must stay readable while the scanner runs.
+  - Default files such as `~/.pgpass` resolve through `$HOME`.
+
 ## v1.5.0 (2026-07-21)
 
 - Add durable wallet identity, birthday, backfill progress, address-balance, outgoing-output, subtree-root, and recovery contracts for exchange operation.

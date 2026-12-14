@@ -121,7 +121,7 @@ jobs:
           if [ "${{ matrix.goos }}" = "linux" ]; then
             cargo zigbuild --locked --release --target "$target" --manifest-path "$manifest"
           else
-            export MACOSX_DEPLOYMENT_TARGET=11.0
+            export MACOSX_DEPLOYMENT_TARGET=12.0
             cargo build --locked --release --target "$target" --manifest-path "$manifest"
           fi
 
@@ -145,7 +145,7 @@ jobs:
             go build -mod=readonly -trimpath -ldflags "-s -w -linkmode external -extldflags '-static'" -o "dist/${BIN_NAME}" "${GO_MAIN}"
             file "dist/${BIN_NAME}" | grep -q "statically linked"
           else
-            export MACOSX_DEPLOYMENT_TARGET=11.0
+            export MACOSX_DEPLOYMENT_TARGET=12.0
             export CC="clang -target ${{ matrix.clang_target }}"
             export CXX="clang++ -target ${{ matrix.clang_target }}"
             go build -mod=readonly -trimpath -ldflags "-s -w" -o "dist/${BIN_NAME}" "${GO_MAIN}"
