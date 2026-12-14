@@ -14,7 +14,7 @@ Designed for exchange/custody integrations where recipient/value data are encryp
 
 - `junocashd` RPC access (recommended: run with `-txindex=1`)
 - Storage backend (Postgres, RocksDB/Pebble, optional MySQL)
-- Go 1.24+ and Rust (build/runtime uses CGO + the Rust `juno_scan` library)
+- Go 1.26.12+ and Rust (build/runtime uses CGO + the Rust `juno_scan` library)
 
 ## Quickstart
 
@@ -294,7 +294,7 @@ Debug/audit querying:
 
 Prereqs:
 
-- Go 1.24+
+- Go 1.26.12+
 - Rust (for `rust/scan`)
 - Docker (for `make test-docker`)
 
