@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,9 +14,11 @@ import (
 	"strings"
 	"time"
 
-	build "github.com/docker/docker/api/types/build"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/go-connections/nat"
+	build "github.com/moby/moby/api/types/build"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
@@ -188,7 +191,7 @@ func startJunocashd(ctx context.Context, rpcUser, rpcPass string) (testcontainer
 			"-rpcpassword=" + rpcPass,
 			"-zmqpubhashblock=tcp://0.0.0.0:28332",
 		},
-		WaitingFor: wait.ForListeningPort(nat.Port("8232/tcp")).WithStartupTimeout(3 * time.Minute),
+		WaitingFor: wait.ForListeningPort("8232/tcp").WithStartupTimeout(3 * time.Minute),
 	}
 	if image := strings.TrimSpace(os.Getenv("JUNO_TEST_JUNOCASHD_IMAGE")); image != "" {
 		req.Image = image
@@ -199,8 +202,8 @@ func startJunocashd(ctx context.Context, rpcUser, rpcPass string) (testcontainer
 			BuildArgs: map[string]*string{
 				"JUNOCASH_VERSION": &version,
 			},
-			BuildOptionsModifier: func(opts *build.ImageBuildOptions) {
-				opts.Platform = "linux/amd64"
+			BuildOptionsModifier: func(opts *client.ImageBuildOptions) {
+				opts.Platforms = []ocispec.Platform{{OS: "linux", Architecture: "amd64"}}
 				opts.Version = build.BuilderBuildKit
 			},
 		}
@@ -226,13 +229,13 @@ func startJunocashd(ctx context.Context, rpcUser, rpcPass string) (testcontainer
 		return nil, "", "", "", err
 	}
 
-	rpcPort, err := c.MappedPort(ctx, nat.Port("8232/tcp"))
+	rpcPort, err := c.MappedPort(ctx, "8232/tcp")
 	if err != nil {
 		_ = c.Terminate(ctx)
 		return nil, "", "", "", err
 	}
 
-	zmqPort, err := c.MappedPort(ctx, nat.Port("28332/tcp"))
+	zmqPort, err := c.MappedPort(ctx, "28332/tcp")
 	if err != nil {
 		_ = c.Terminate(ctx)
 		return nil, "", "", "", err
@@ -255,7 +258,7 @@ func startPostgres(ctx context.Context) (testcontainers.Container, string, error
 			"POSTGRES_PASSWORD": defaultPostgresPassword,
 			"POSTGRES_DB":       defaultPostgresDB,
 		},
-		WaitingFor: wait.ForListeningPort(nat.Port("5432/tcp")).WithStartupTimeout(60 * time.Second),
+		WaitingFor: wait.ForListeningPort("5432/tcp").WithStartupTimeout(60 * time.Second),
 	}
 
 	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
@@ -271,7 +274,7 @@ func startPostgres(ctx context.Context) (testcontainers.Container, string, error
 		_ = c.Terminate(ctx)
 		return nil, "", err
 	}
-	port, err := c.MappedPort(ctx, nat.Port("5432/tcp"))
+	port, err := c.MappedPort(ctx, "5432/tcp")
 	if err != nil {
 		_ = c.Terminate(ctx)
 		return nil, "", err
@@ -291,7 +294,7 @@ func startMySQL(ctx context.Context) (testcontainers.Container, string, error) {
 			"MYSQL_USER":          defaultMySQLUser,
 			"MYSQL_PASSWORD":      defaultMySQLPassword,
 		},
-		WaitingFor: wait.ForListeningPort(nat.Port("3306/tcp")).WithStartupTimeout(90 * time.Second),
+		WaitingFor: wait.ForListeningPort("3306/tcp").WithStartupTimeout(90 * time.Second),
 	}
 
 	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
@@ -307,7 +310,7 @@ func startMySQL(ctx context.Context) (testcontainers.Container, string, error) {
 		_ = c.Terminate(ctx)
 		return nil, "", err
 	}
-	port, err := c.MappedPort(ctx, nat.Port("3306/tcp"))
+	port, err := c.MappedPort(ctx, "3306/tcp")
 	if err != nil {
 		_ = c.Terminate(ctx)
 		return nil, "", err
@@ -321,7 +324,7 @@ func startNATS(ctx context.Context) (testcontainers.Container, string, error) {
 	req := testcontainers.ContainerRequest{
 		Image:        defaultNATSImage,
 		ExposedPorts: []string{"4222/tcp"},
-		WaitingFor:   wait.ForListeningPort(nat.Port("4222/tcp")).WithStartupTimeout(30 * time.Second),
+		WaitingFor:   wait.ForListeningPort("4222/tcp").WithStartupTimeout(30 * time.Second),
 	}
 
 	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
@@ -337,7 +340,7 @@ func startNATS(ctx context.Context) (testcontainers.Container, string, error) {
 		_ = c.Terminate(ctx)
 		return nil, "", err
 	}
-	port, err := c.MappedPort(ctx, nat.Port("4222/tcp"))
+	port, err := c.MappedPort(ctx, "4222/tcp")
 	if err != nil {
 		_ = c.Terminate(ctx)
 		return nil, "", err
@@ -350,7 +353,7 @@ func startRabbitMQ(ctx context.Context) (testcontainers.Container, string, error
 	req := testcontainers.ContainerRequest{
 		Image:        defaultRabbitMQImage,
 		ExposedPorts: []string{"5672/tcp"},
-		WaitingFor:   wait.ForListeningPort(nat.Port("5672/tcp")).WithStartupTimeout(60 * time.Second),
+		WaitingFor:   wait.ForListeningPort("5672/tcp").WithStartupTimeout(60 * time.Second),
 	}
 
 	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
@@ -366,7 +369,7 @@ func startRabbitMQ(ctx context.Context) (testcontainers.Container, string, error
 		_ = c.Terminate(ctx)
 		return nil, "", err
 	}
-	port, err := c.MappedPort(ctx, nat.Port("5672/tcp"))
+	port, err := c.MappedPort(ctx, "5672/tcp")
 	if err != nil {
 		_ = c.Terminate(ctx)
 		return nil, "", err
@@ -397,11 +400,11 @@ func startKafka(ctx context.Context) (testcontainers.Container, string, error) {
 			fmt.Sprintf("--advertise-kafka-addr=PLAINTEXT://127.0.0.1:%d", hostPort),
 		},
 		HostConfigModifier: func(cfg *container.HostConfig) {
-			cfg.PortBindings = nat.PortMap{
-				nat.Port("9092/tcp"): []nat.PortBinding{{HostIP: "127.0.0.1", HostPort: strconv.Itoa(hostPort)}},
+			cfg.PortBindings = network.PortMap{
+				network.MustParsePort("9092/tcp"): []network.PortBinding{{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: strconv.Itoa(hostPort)}},
 			}
 		},
-		WaitingFor: wait.ForListeningPort(nat.Port("9092/tcp")).WithStartupTimeout(120 * time.Second),
+		WaitingFor: wait.ForListeningPort("9092/tcp").WithStartupTimeout(120 * time.Second),
 	}
 
 	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
