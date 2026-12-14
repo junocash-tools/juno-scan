@@ -154,7 +154,39 @@ func StartJunocashdNode(ctx context.Context, cfg JunocashdNodeConfig) (*Junocash
 		c:           c,
 	}
 
+	if err := n.waitForCLIReady(ctx, 3*time.Minute); err != nil {
+		_ = c.Terminate(ctx)
+		return nil, err
+	}
+
 	return n, nil
+}
+
+// waitForCLIReady blocks until junocash-cli inside the container can reach the
+// node's RPC server. The listening-port wait strategy can succeed before the
+// RPC server accepts in-container CLI calls, so tests that drive the node via
+// ExecCLI right after start would otherwise race daemon warmup.
+func (n *JunocashdNode) waitForCLIReady(ctx context.Context, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		out, err := n.ExecCLI(ctx, "getblockcount")
+		if err == nil {
+			if _, perr := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64); perr == nil {
+				return nil
+			}
+			err = fmt.Errorf("unexpected getblockcount output %q", strings.TrimSpace(string(out)))
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return fmt.Errorf("junocashd: cli not ready after %s: %w", timeout, lastErr)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("junocashd: cli not ready: %w (last error: %v)", ctx.Err(), lastErr)
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 }
 
 func (n *JunocashdNode) Terminate(ctx context.Context) error {
