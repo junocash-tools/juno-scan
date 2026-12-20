@@ -214,6 +214,7 @@ func (s *Scanner) run(ctx context.Context, zmqNotify <-chan struct{}) error {
 }
 
 func (s *Scanner) scanOnce(ctx context.Context) error {
+	nodeBehindRechecked := false
 	for ctx.Err() == nil {
 		tip, ok, err := s.st.Tip(ctx)
 		if err != nil {
@@ -229,6 +230,24 @@ func (s *Scanner) scanOnce(ctx context.Context) error {
 		if err != nil {
 			return wrapRPCError(err, "scanner: getblockcount")
 		}
+		if ok && tip.Height > chainHeight {
+			action, err := s.checkNodeBehindScanner(ctx, tip.Height, chainHeight)
+			if err != nil {
+				return err
+			}
+			if action == nodeBehindRecheck {
+				if nodeBehindRechecked {
+					return wrapRPCError(&nodeCatchingUpError{
+						reason:        "getblockcount still behind getblockchaininfo",
+						scannerHeight: tip.Height,
+						nodeHeight:    chainHeight,
+					}, "scanner: node behind scanner tip")
+				}
+				nodeBehindRechecked = true
+				continue
+			}
+		}
+		nodeBehindRechecked = false
 		s.recordNodeHeight(chainHeight)
 		if ok {
 			rolledBack, err := s.reconcileCanonicalTip(ctx, tip, chainHeight)

@@ -2,6 +2,8 @@ package scanner
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -116,6 +118,23 @@ func TestIsTransientRPCErrorClassification(t *testing.T) {
 		// Fatal: configuration and integrity.
 		{"unsupported url scheme", live, rpc(urlErr(errors.New(`unsupported protocol scheme "ftp"`))), false},
 		{"malformed url", live, rpc(fmt.Errorf("junocashd: new request: %w", &url.Error{Op: "parse", URL: "http://::1:8232", Err: errors.New("invalid port")})), false},
+		{"invalid port", live, rpc(urlErr(&net.OpError{Op: "dial", Net: "tcp", Err: &net.AddrError{Err: "invalid port", Addr: "127.0.0.1:99999"}})), false},
+		{"missing port", live, rpc(urlErr(&net.OpError{Op: "dial", Net: "tcp", Err: &net.AddrError{Err: "missing port in address", Addr: "127.0.0.1"}})), false},
+		{"invalid addr", live, rpc(urlErr(&net.OpError{Op: "dial", Net: "tcp", Err: net.InvalidAddrError("invalid address")})), false},
+		{"unknown network", live, rpc(urlErr(&net.OpError{Op: "dial", Net: "tcpx", Err: net.UnknownNetworkError("tcpx")})), false},
+		{"parse error", live, rpc(urlErr(&net.OpError{Op: "dial", Net: "tcp", Err: &net.ParseError{Type: "IP address", Text: "999.1.1.1"}})), false},
+		{"proxyconnect untrusted cert", live, rpc(urlErr(&net.OpError{Op: "proxyconnect", Net: "tcp", Err: &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}})), false},
+		{"proxyconnect record header", live, rpc(urlErr(&net.OpError{Op: "proxyconnect", Net: "tcp", Err: tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}})), false},
+		{"x509 unknown authority", live, rpc(urlErr(&net.OpError{Op: "proxyconnect", Net: "tcp", Err: x509.UnknownAuthorityError{}})), false},
+		{"x509 certificate invalid", live, rpc(urlErr(&net.OpError{Op: "proxyconnect", Net: "tcp", Err: x509.CertificateInvalidError{Reason: x509.Expired}})), false},
+		{"x509 hostname", live, rpc(urlErr(&net.OpError{Op: "proxyconnect", Net: "tcp", Err: x509.HostnameError{Certificate: &x509.Certificate{}, Host: "junocashd"}})), false},
+		{"x509 system roots", live, rpc(urlErr(&net.OpError{Op: "proxyconnect", Net: "tcp", Err: x509.SystemRootsError{}})), false},
+		{"x509 insecure algorithm", live, rpc(urlErr(&net.OpError{Op: "proxyconnect", Net: "tcp", Err: x509.InsecureAlgorithmError(x509.MD5WithRSA)})), false},
+		{"x509 critical extension", live, rpc(urlErr(&net.OpError{Op: "proxyconnect", Net: "tcp", Err: x509.UnhandledCriticalExtension{}})), false},
+		{"dns not found stays transient", live, rpc(urlErr(&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "junocashd", IsNotFound: true}})), true},
+		{"dns temporary stays transient", live, rpc(urlErr(&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "server misbehaving", Name: "junocashd", IsTemporary: true}})), true},
+		{"node catching up", live, wrapRPCError(&nodeCatchingUpError{reason: "initial block download"}, "scanner: node behind scanner tip"), true},
+		{"node catching up with canceled parent", canceled, wrapRPCError(&nodeCatchingUpError{reason: "initial block download"}, "scanner: node behind scanner tip"), false},
 		{"malformed json", live, rpc(fmt.Errorf("junocashd: unmarshal response: %w", &json.SyntaxError{Offset: 1})), false},
 		{"unexpected block height", live, errors.New("scanner: daemon returned unexpected height: got 3 want 4"), false},
 		{"duplicate nullifier", live, errors.New("scanner: getrawtransaction(ab) returned duplicate Orchard nullifier cd"), false},
@@ -232,6 +251,118 @@ func TestIsTransientRPCErrorRealTransport(t *testing.T) {
 	t.Run("unsupported scheme is fatal", func(t *testing.T) {
 		if err, transient := classify(t, sdkjunocashd.New("ftp://127.0.0.1:8232", "", "")); transient {
 			t.Fatalf("unsupported scheme classified transient: %v", err)
+		}
+	})
+	t.Run("invalid port is fatal", func(t *testing.T) {
+		err, transient := classify(t, sdkjunocashd.New("http://127.0.0.1:99999", "", ""))
+		var addrErr *net.AddrError
+		if !errors.As(err, &addrErr) {
+			t.Fatalf("expected *net.AddrError in chain: %v", err)
+		}
+		if transient {
+			t.Fatalf("invalid port classified transient: %v", err)
+		}
+	})
+	t.Run("untrusted tls certificate is fatal", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		defer srv.Close()
+		if err, transient := classify(t, sdkjunocashd.New(srv.URL, "", "")); transient {
+			t.Fatalf("untrusted certificate classified transient: %v", err)
+		}
+	})
+	t.Run("untrusted tls proxy certificate is fatal", func(t *testing.T) {
+		// A TLS failure talking to an HTTPS proxy arrives inside a
+		// *net.OpError ("proxyconnect"), which implements net.Error.
+		proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		defer proxy.Close()
+		proxyURL, err := url.Parse(proxy.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cli := sdkjunocashd.New("http://junocashd.test:8232", "", "", sdkjunocashd.WithHTTPClient(&http.Client{
+			Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		}))
+		err, transient := classify(t, cli)
+		var opErr *net.OpError
+		var certErr *tls.CertificateVerificationError
+		if !errors.As(err, &opErr) || !errors.As(err, &certErr) {
+			t.Fatalf("expected proxyconnect *net.OpError with certificate error: %v", err)
+		}
+		if transient {
+			t.Fatalf("proxy certificate failure classified transient: %v", err)
+		}
+	})
+	t.Run("tls record header error is fatal", func(t *testing.T) {
+		// An https URL pointed at a plain-TCP service that answers with
+		// non-TLS, non-HTTP bytes yields tls.RecordHeaderError; via a proxy
+		// it is wrapped in a *net.OpError.
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		go func() {
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer conn.Close()
+					// Wait for the ClientHello so the reply is not lost to a
+					// connection reset, then keep the socket open until the
+					// client gives up.
+					_, _ = conn.Read(make([]byte, 1))
+					_, _ = conn.Write([]byte("not a tls server\r\n"))
+					_, _ = io.Copy(io.Discard, conn)
+				}()
+			}
+		}()
+		direct := sdkjunocashd.New("https://"+listener.Addr().String(), "", "")
+		err, transient := classify(t, direct)
+		var recordErr tls.RecordHeaderError
+		if !errors.As(err, &recordErr) {
+			t.Fatalf("expected tls.RecordHeaderError: %v", err)
+		}
+		if transient {
+			t.Fatalf("record header error classified transient: %v", err)
+		}
+
+		proxyURL := &url.URL{Scheme: "https", Host: listener.Addr().String()}
+		viaProxy := sdkjunocashd.New("http://junocashd.test:8232", "", "", sdkjunocashd.WithHTTPClient(&http.Client{
+			Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		}))
+		err, transient = classify(t, viaProxy)
+		var opErr *net.OpError
+		if !errors.As(err, &recordErr) || !errors.As(err, &opErr) {
+			t.Fatalf("expected proxyconnect *net.OpError with tls.RecordHeaderError: %v", err)
+		}
+		if transient {
+			t.Fatalf("proxy record header error classified transient: %v", err)
+		}
+	})
+	t.Run("https against plain http server is fatal", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		defer srv.Close()
+		if err, transient := classify(t, sdkjunocashd.New(strings.Replace(srv.URL, "http://", "https://", 1), "", "")); transient {
+			t.Fatalf("scheme mismatch classified transient: %v", err)
+		}
+	})
+	t.Run("dns not found stays transient", func(t *testing.T) {
+		// A Docker Compose service name stops resolving (NXDOMAIN) while its
+		// container is stopped or recreated.
+		cli := sdkjunocashd.New("http://junocashd:8232", "", "", sdkjunocashd.WithHTTPClient(&http.Client{
+			Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return nil, &net.OpError{Op: "dial", Net: network, Err: &net.DNSError{Err: "no such host", Name: "junocashd", IsNotFound: true}}
+			}},
+		}))
+		err, transient := classify(t, cli)
+		var dnsErr *net.DNSError
+		if !errors.As(err, &dnsErr) || !dnsErr.IsNotFound {
+			t.Fatalf("expected NXDOMAIN *net.DNSError: %v", err)
+		}
+		if !transient {
+			t.Fatalf("NXDOMAIN classified fatal: %v", err)
 		}
 	})
 	t.Run("parent canceled during refused dial is fatal", func(t *testing.T) {
@@ -672,4 +803,492 @@ func TestRunClearsReadinessDuringOutageAndRecovers(t *testing.T) {
 	}
 	waitForLogLine(t, logs, "recovered after")
 	assertStopsPromptly(t, cancel, done)
+}
+
+// catchUpRPC is a fake junocashd for a scanner whose store holds hash-0 ..
+// hash-10. Its active chain is hash-0 .. hash-<count>; getblockchaininfo and
+// getchaintips are scripted so a test can model IBD, -reindex, an unclean
+// restart replaying blocks from disk, or invalidateblock.
+type catchUpRPC struct {
+	mu sync.Mutex
+	// countPlan overrides getblockcount per call; afterwards count is used.
+	countPlan []int64
+	count     int64
+	info      map[string]any
+	tips      []map[string]any
+	calls     map[string]int
+}
+
+func newCatchUpRPC(t *testing.T, count int64) (*catchUpRPC, *httptest.Server) {
+	t.Helper()
+	fake := &catchUpRPC{count: count, calls: make(map[string]int)}
+	fake.setSynced(count)
+	srv := httptest.NewServer(http.HandlerFunc(fake.serve))
+	t.Cleanup(srv.Close)
+	return fake, srv
+}
+
+func catchUpIBDComplete(complete bool) *bool { return &complete }
+
+// setNode sets the node's active height, best header and IBD flag. A nil
+// ibdComplete omits initial_block_download_complete.
+func (f *catchUpRPC) setNode(count, headers int64, ibdComplete *bool, tips ...map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.countPlan = nil
+	f.count = count
+	f.info = map[string]any{"chain": "regtest", "blocks": count, "headers": headers}
+	if ibdComplete != nil {
+		f.info["initial_block_download_complete"] = *ibdComplete
+	}
+	f.tips = append([]map[string]any{{"height": count, "hash": fmt.Sprintf("hash-%d", count), "branchlen": 0, "status": "active"}}, tips...)
+}
+
+// setNodeLegacy reports only the older "initialblockdownload" flag.
+func (f *catchUpRPC) setNodeLegacy(count, headers int64, ibd bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.countPlan = nil
+	f.count = count
+	f.info = map[string]any{"chain": "regtest", "blocks": count, "headers": headers, "initialblockdownload": ibd}
+	f.tips = []map[string]any{{"height": count, "hash": fmt.Sprintf("hash-%d", count), "branchlen": 0, "status": "active"}}
+}
+
+func (f *catchUpRPC) setSynced(count int64) {
+	f.setNode(count, count, catchUpIBDComplete(true))
+}
+
+func (f *catchUpRPC) callCount(method string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[method]
+}
+
+func (f *catchUpRPC) resetCalls() {
+	f.mu.Lock()
+	f.calls = make(map[string]int)
+	f.mu.Unlock()
+}
+
+func (f *catchUpRPC) serve(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		ID     json.RawMessage   `json:"id"`
+		Method string            `json:"method"`
+		Params []json.RawMessage `json:"params"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	f.calls[request.Method]++
+	var result any
+	rpcError := any(nil)
+	switch request.Method {
+	case "getblockcount":
+		result = f.count
+		if len(f.countPlan) > 0 {
+			result = f.countPlan[0]
+			f.countPlan = f.countPlan[1:]
+		}
+	case "getblockchaininfo":
+		result = f.info
+	case "getchaintips":
+		result = f.tips
+	case "getblockhash":
+		var height int64
+		if len(request.Params) != 1 || json.Unmarshal(request.Params[0], &height) != nil {
+			f.mu.Unlock()
+			http.Error(w, "bad getblockhash params", http.StatusBadRequest)
+			return
+		}
+		if height < 0 || height > f.count {
+			rpcError = map[string]any{"code": -8, "message": "Block height out of range"}
+		} else {
+			result = fmt.Sprintf("hash-%d", height)
+		}
+	case "getrawmempool":
+		result = []string{}
+	default:
+		f.mu.Unlock()
+		http.Error(w, "unexpected method "+request.Method, http.StatusBadRequest)
+		return
+	}
+	f.mu.Unlock()
+	if rpcError != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"id": request.ID, "result": result, "error": rpcError})
+}
+
+// rollbackCountingStore records every RollbackToHeight call.
+type rollbackCountingStore struct {
+	store.Store
+	mu        sync.Mutex
+	rollbacks []int64
+}
+
+func (s *rollbackCountingStore) RollbackToHeight(ctx context.Context, height int64) error {
+	s.mu.Lock()
+	s.rollbacks = append(s.rollbacks, height)
+	s.mu.Unlock()
+	return s.Store.RollbackToHeight(ctx, height)
+}
+
+func (s *rollbackCountingStore) rollbackHeights() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]int64(nil), s.rollbacks...)
+}
+
+// openCatchUpStore holds blocks hash-0 .. hash-10 and a confirmed deposit at
+// height 9 for wallet "hot", so a rollback below 9 emits DepositOrphaned.
+func openCatchUpStore(t *testing.T) *rollbackCountingStore {
+	t.Helper()
+	ctx := context.Background()
+	hashes := make([]string, 11)
+	for i := range hashes {
+		hashes[i] = fmt.Sprintf("hash-%d", i)
+	}
+	base := openReorgStore(t, hashes...)
+	if err := base.(*rocksdb.Store).UpsertWalletBirthday(ctx, "hot", "ufvk-hot", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.WithTx(ctx, func(tx store.Tx) error {
+		position := int64(0)
+		_, err := tx.InsertNote(ctx, store.Note{
+			WalletID:      "hot",
+			TxID:          strings.Repeat("a", 64),
+			ActionIndex:   0,
+			Height:        9,
+			ValueZat:      100,
+			NoteNullifier: strings.Repeat("1", 64),
+			Position:      &position,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return &rollbackCountingStore{Store: base}
+}
+
+func walletEventKinds(t *testing.T, st store.Store) []string {
+	t.Helper()
+	evs, _, err := st.ListWalletEvents(context.Background(), "hot", 0, 1000, store.EventFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := make([]string, 0, len(evs))
+	for _, ev := range evs {
+		kinds = append(kinds, ev.Kind)
+	}
+	return kinds
+}
+
+func assertNoRollback(t *testing.T, st *rollbackCountingStore, epoch string) {
+	t.Helper()
+	if got := st.rollbackHeights(); len(got) != 0 {
+		t.Fatalf("RollbackToHeight called with %v; want no rollback", got)
+	}
+	if tip := mustStoreTip(t, st); tip.Height != 10 || tip.Hash != "hash-10" {
+		t.Fatalf("store tip=%+v want 10/hash-10", tip)
+	}
+	if kinds := walletEventKinds(t, st); len(kinds) != 0 {
+		t.Fatalf("wallet events=%v want none (no orphan/unconfirmed events)", kinds)
+	}
+	if after, err := st.EventEpoch(context.Background()); err != nil || after != epoch {
+		t.Fatalf("event epoch=%q err=%v want %q", after, err, epoch)
+	}
+}
+
+func waitForScannerStatus(t *testing.T, sc *Scanner, ready bool) Status {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		status := sc.Status()
+		if status.NodeHeightKnown == ready && status.MempoolRefresh.Ready == ready {
+			return status
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("status never reached ready=%v: %+v", ready, sc.Status())
+	return Status{}
+}
+
+// TestRunNodeCatchingUpRetriesWithoutRollback covers junocashd coming back
+// below the scanner tip while it still connects blocks it already has: the
+// scanner must fail closed and back off, never roll back, and resume cleanly
+// once the node reaches the tip again.
+func TestRunNodeCatchingUpRetriesWithoutRollback(t *testing.T) {
+	cases := []struct {
+		name     string
+		set      func(f *catchUpRPC)
+		wantLog  string
+		wantTips bool
+	}{
+		{
+			name:    "initial block download",
+			set:     func(f *catchUpRPC) { f.setNode(7, 7, catchUpIBDComplete(false)) },
+			wantLog: "initial block download",
+		},
+		{
+			name:    "initial block download with headers ahead",
+			set:     func(f *catchUpRPC) { f.setNode(7, 10, catchUpIBDComplete(false)) },
+			wantLog: "initial block download",
+		},
+		{
+			name:    "legacy initialblockdownload flag",
+			set:     func(f *catchUpRPC) { f.setNodeLegacy(7, 7, true) },
+			wantLog: "initial block download",
+		},
+		{
+			name: "unclean restart valid-fork tip",
+			set: func(f *catchUpRPC) {
+				f.setNode(7, 10, catchUpIBDComplete(true), map[string]any{"height": 10, "hash": "hash-10", "branchlen": 3, "status": "valid-fork"})
+			},
+			wantLog:  "valid-fork tip at height 10",
+			wantTips: true,
+		},
+		{
+			name: "unclean restart valid-headers tip",
+			set: func(f *catchUpRPC) {
+				f.setNode(7, 10, catchUpIBDComplete(true), map[string]any{"height": 10, "hash": "hash-10", "branchlen": 3, "status": "valid-headers"})
+			},
+			wantLog:  "valid-headers tip at height 10",
+			wantTips: true,
+		},
+		{
+			name: "headers-only tip beside an invalid one",
+			set: func(f *catchUpRPC) {
+				f.setNode(7, 12, catchUpIBDComplete(true),
+					map[string]any{"height": 9, "hash": "stale-9", "branchlen": 2, "status": "invalid"},
+					map[string]any{"height": 12, "hash": "hash-12", "branchlen": 5, "status": "headers-only"})
+			},
+			wantLog:  "headers-only tip at height 12",
+			wantTips: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := openCatchUpStore(t)
+			epoch, err := st.EventEpoch(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			fake, srv := newCatchUpRPC(t, 10)
+			sc, logs := newRetryScanner(t, st, srv.URL, 5*time.Millisecond, 5*time.Millisecond, 20*time.Millisecond)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := startRun(ctx, sc, nil)
+
+			waitForScannerStatus(t, sc, true)
+			// Normal polling at the tip makes no extra RPC calls.
+			if n := fake.callCount("getblockchaininfo") + fake.callCount("getchaintips"); n != 0 {
+				t.Fatalf("catch-up RPCs called %d times while at tip", n)
+			}
+
+			tc.set(fake)
+			waitForScannerStatus(t, sc, false)
+			waitForLogLine(t, logs, "consecutive=3")
+			lines, statuses := logs.snapshot()
+			for i, line := range lines {
+				if !strings.Contains(line, "scanner: transient junocashd rpc failure") || !strings.Contains(line, "junocashd is catching up") || !strings.Contains(line, tc.wantLog) {
+					t.Fatalf("log[%d]=%q want catching-up failure containing %q", i, line, tc.wantLog)
+				}
+				if statuses[i].NodeHeightKnown || statuses[i].MempoolRefresh.Ready {
+					t.Fatalf("readiness not cleared at log %d: %+v", i, statuses[i])
+				}
+			}
+			if gotTips := fake.callCount("getchaintips") > 0; gotTips != tc.wantTips {
+				t.Fatalf("getchaintips called=%v want %v", gotTips, tc.wantTips)
+			}
+			assertNoRollback(t, st, epoch)
+
+			// The node finishes replaying its blocks: scanning resumes at the
+			// same tip with no rollback.
+			fake.setSynced(10)
+			status := waitForScannerStatus(t, sc, true)
+			if status.NodeHeight != 10 || status.MempoolRefresh.Height != 10 || status.MempoolRefresh.EventEpoch != epoch {
+				t.Fatalf("recovered status=%+v", status)
+			}
+			waitForLogLine(t, logs, "recovered after")
+			assertNoRollback(t, st, epoch)
+			assertStopsPromptly(t, cancel, done)
+		})
+	}
+}
+
+// TestScanOnceRollsBackWhenNodeChainIsShorter keeps genuine rollbacks, such
+// as after invalidateblock (where junocash keeps the invalidated block as its
+// best header, so headers > blocks with only invalid tips above blocks).
+func TestScanOnceRollsBackWhenNodeChainIsShorter(t *testing.T) {
+	cases := []struct {
+		name     string
+		set      func(f *catchUpRPC)
+		wantTips bool
+	}{
+		{
+			name: "invalidateblock leaves invalid tip above blocks",
+			set: func(f *catchUpRPC) {
+				f.setNode(7, 10, catchUpIBDComplete(true), map[string]any{"height": 8, "hash": "hash-8", "branchlen": 1, "status": "invalid"})
+			},
+			wantTips: true,
+		},
+		{
+			name: "only invalid tips above blocks",
+			set: func(f *catchUpRPC) {
+				f.setNode(7, 10, catchUpIBDComplete(true),
+					map[string]any{"height": 8, "hash": "hash-8", "branchlen": 1, "status": "invalid"},
+					map[string]any{"height": 10, "hash": "other-10", "branchlen": 3, "status": "invalid"},
+					map[string]any{"height": 6, "hash": "old-6", "branchlen": 1, "status": "valid-fork"})
+			},
+			wantTips: true,
+		},
+		{
+			name: "headers equal blocks",
+			set:  func(f *catchUpRPC) { f.setNode(7, 7, catchUpIBDComplete(true)) },
+		},
+		{
+			name: "legacy initialblockdownload false",
+			set:  func(f *catchUpRPC) { f.setNodeLegacy(7, 7, false) },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := openCatchUpStore(t)
+			fake, srv := newCatchUpRPC(t, 10)
+			sc, _ := newRetryScanner(t, st, srv.URL, time.Millisecond, time.Millisecond, time.Millisecond)
+			tc.set(fake)
+
+			if err := sc.scanOnce(context.Background()); err != nil {
+				t.Fatalf("scanOnce err=%v", err)
+			}
+			if got := st.rollbackHeights(); fmt.Sprint(got) != "[7]" {
+				t.Fatalf("rollbacks=%v want [7]", got)
+			}
+			if tip := mustStoreTip(t, st); tip.Height != 7 || tip.Hash != "hash-7" {
+				t.Fatalf("tip after rollback=%+v", tip)
+			}
+			kinds := walletEventKinds(t, st)
+			if !strings.Contains(fmt.Sprint(kinds), "DepositOrphaned") {
+				t.Fatalf("rollback events=%v want DepositOrphaned for the height-9 deposit", kinds)
+			}
+			if gotTips := fake.callCount("getchaintips") > 0; gotTips != tc.wantTips {
+				t.Fatalf("getchaintips called=%v want %v", gotTips, tc.wantTips)
+			}
+			if status := sc.Status(); !status.NodeHeightKnown || status.NodeHeight != 7 {
+				t.Fatalf("status after rollback=%+v", status)
+			}
+		})
+	}
+}
+
+// TestScanOnceNodeCaughtUpMidPollDoesNotRollBack covers getblockcount
+// answering below the tip while getblockchaininfo already sees the node at
+// the tip: scanOnce reads the tip again instead of rolling back.
+func TestScanOnceNodeCaughtUpMidPollDoesNotRollBack(t *testing.T) {
+	st := openCatchUpStore(t)
+	epoch, err := st.EventEpoch(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake, srv := newCatchUpRPC(t, 10)
+	sc, _ := newRetryScanner(t, st, srv.URL, time.Millisecond, time.Millisecond, time.Millisecond)
+	fake.mu.Lock()
+	fake.countPlan = []int64{7}
+	fake.mu.Unlock()
+
+	if err := sc.scanOnce(context.Background()); err != nil {
+		t.Fatalf("scanOnce err=%v", err)
+	}
+	if got := fake.callCount("getblockcount"); got != 2 {
+		t.Fatalf("getblockcount calls=%d want 2", got)
+	}
+	if got := fake.callCount("getchaintips"); got != 0 {
+		t.Fatalf("getchaintips calls=%d want 0", got)
+	}
+	if status := sc.Status(); !status.NodeHeightKnown || status.NodeHeight != 10 || !status.MempoolRefresh.Ready {
+		t.Fatalf("status=%+v", status)
+	}
+	assertNoRollback(t, st, epoch)
+
+	t.Run("persistent mismatch is transient", func(t *testing.T) {
+		fake.resetCalls()
+		fake.mu.Lock()
+		fake.countPlan = []int64{7, 7, 7}
+		fake.mu.Unlock()
+		err := sc.scanOnce(context.Background())
+		if !isTransientRPCError(context.Background(), err) || !strings.Contains(err.Error(), "getblockcount still behind getblockchaininfo") {
+			t.Fatalf("scanOnce err=%v want transient catching-up error", err)
+		}
+		if got := fake.callCount("getblockcount"); got != 2 {
+			t.Fatalf("getblockcount calls=%d want 2", got)
+		}
+		assertNoRollback(t, st, epoch)
+	})
+
+	t.Run("node connecting blocks between calls is transient", func(t *testing.T) {
+		fake.resetCalls()
+		fake.setNode(8, 8, catchUpIBDComplete(true))
+		fake.mu.Lock()
+		fake.countPlan = []int64{7}
+		fake.mu.Unlock()
+		err := sc.scanOnce(context.Background())
+		if !isTransientRPCError(context.Background(), err) || !strings.Contains(err.Error(), "active chain moved") {
+			t.Fatalf("scanOnce err=%v want transient catching-up error", err)
+		}
+		if got := fake.callCount("getchaintips"); got != 0 {
+			t.Fatalf("getchaintips calls=%d want 0", got)
+		}
+		assertNoRollback(t, st, epoch)
+	})
+}
+
+func TestNodeCatchingUpRPCErrorsAreClassified(t *testing.T) {
+	st := openCatchUpStore(t)
+	epoch, err := st.EventEpoch(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method    string
+		code      int
+		transient bool
+	}{
+		{"getblockchaininfo", -28, true},
+		{"getchaintips", -28, true},
+		{"getblockchaininfo", -32601, false},
+	} {
+		t.Run(fmt.Sprintf("%s %d", tc.method, tc.code), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&request)
+				switch request.Method {
+				case tc.method:
+					w.WriteHeader(http.StatusInternalServerError)
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": request.ID, "result": nil, "error": map[string]any{"code": tc.code, "message": "scripted"}})
+				case "getblockcount":
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": request.ID, "result": 7, "error": nil})
+				case "getblockchaininfo":
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": request.ID, "result": map[string]any{"blocks": 7, "headers": 10, "initial_block_download_complete": true}, "error": nil})
+				default:
+					http.Error(w, "unexpected method "+request.Method, http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			sc, _ := newRetryScanner(t, st, srv.URL, time.Millisecond, time.Millisecond, time.Millisecond)
+			err := sc.scanOnce(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "scanner: "+tc.method) {
+				t.Fatalf("scanOnce err=%v", err)
+			}
+			if got := isTransientRPCError(context.Background(), err); got != tc.transient {
+				t.Fatalf("transient=%v want %v: %v", got, tc.transient, err)
+			}
+			assertNoRollback(t, st, epoch)
+		})
+	}
 }

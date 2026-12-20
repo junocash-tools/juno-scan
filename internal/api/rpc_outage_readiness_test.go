@@ -23,6 +23,17 @@ type outageRPC struct {
 	down      bool
 	downCalls int
 	tipHash   string
+	// catchingUp models junocashd restarted after an unclean stop: it answers
+	// RPC at height 5 while it reconnects blocks 6..10 already on disk.
+	catchingUp     bool
+	catchUpCalls   int
+	chainInfoCalls int
+}
+
+func (f *outageRPC) setCatchingUp(catchingUp bool) {
+	f.mu.Lock()
+	f.catchingUp = catchingUp
+	f.mu.Unlock()
 }
 
 func (f *outageRPC) setDown(down bool) {
@@ -46,6 +57,13 @@ func (f *outageRPC) serve(w http.ResponseWriter, r *http.Request) {
 	if down {
 		f.downCalls++
 	}
+	catchingUp := f.catchingUp
+	if catchingUp && request.Method == "getblockcount" {
+		f.catchUpCalls++
+	}
+	if request.Method == "getblockchaininfo" {
+		f.chainInfoCalls++
+	}
 	f.mu.Unlock()
 	if down {
 		switch failure {
@@ -66,6 +84,20 @@ func (f *outageRPC) serve(w http.ResponseWriter, r *http.Request) {
 	switch request.Method {
 	case "getblockcount":
 		result = int64(10)
+		if catchingUp {
+			result = int64(5)
+		}
+	case "getblockchaininfo":
+		blocks := int64(10)
+		if catchingUp {
+			blocks = 5
+		}
+		result = map[string]any{"chain": "regtest", "blocks": blocks, "headers": int64(10), "initial_block_download_complete": true}
+	case "getchaintips":
+		result = []map[string]any{
+			{"height": int64(10), "hash": f.tipHash, "branchlen": 5, "status": "valid-fork"},
+			{"height": int64(5), "hash": "active-5", "branchlen": 0, "status": "active"},
+		}
 	case "getblockhash":
 		result = f.tipHash
 	case "getrawmempool":
@@ -229,6 +261,187 @@ func TestRPCOutageDegradesReadinessAndRecoversWithSameEventEpoch(t *testing.T) {
 	assertReady(after)
 	if after["event_epoch"] != epoch {
 		t.Fatalf("event_epoch rotated across junocashd outage: before=%s after=%v", epoch, after["event_epoch"])
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("scanner run=%v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("scanner did not stop after cancel")
+	}
+}
+
+// TestNodeCatchUpAfterRestartFailsClosedWithoutRollback: junocashd restarted
+// after an unclean stop answers below the scanner tip while it reconnects
+// blocks already on disk. Health and note status must fail closed, and the
+// scanner must not roll back (no DepositOrphaned/DepositUnconfirmed events).
+func TestNodeCatchUpAfterRestartFailsClosedWithoutRollback(t *testing.T) {
+	ctx := context.Background()
+	st := openNoteStatusAPIStore(t)
+	defer st.Close()
+
+	tipHash := txidForTest('e')
+	noteTxID := txidForTest('a')
+	if err := st.UpsertWalletBirthday(ctx, "hot", "ufvk-hot", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WithTx(ctx, func(tx store.Tx) error {
+		if err := tx.InsertBlock(ctx, store.Block{Height: 10, Hash: tipHash}); err != nil {
+			return err
+		}
+		position := int64(0)
+		_, err := tx.InsertNote(ctx, store.Note{WalletID: "hot", TxID: noteTxID, ActionIndex: 0, Height: 8, ValueZat: 100, NoteNullifier: txidForTest('1'), Position: &position})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	progress, _, err := st.WalletBackfillStatus(ctx, "hot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	progress.NextHeight, progress.TargetHeight, progress.State = 11, 10, "complete"
+	if err := st.SetWalletBackfillProgress(ctx, progress); err != nil {
+		t.Fatal(err)
+	}
+	epoch, err := st.EventEpoch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake := &outageRPC{tipHash: tipHash}
+	rpcServer := httptest.NewServer(http.HandlerFunc(fake.serve))
+	defer rpcServer.Close()
+	sc, err := scanner.New(st, sdkjunocashd.New(rpcServer.URL, "", ""), "jregtest", 10*time.Millisecond, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := New(st,
+		WithRuntimeStatus("regtest", "jregtest", 100, 2, func() (int64, bool) {
+			status := sc.Status()
+			return status.NodeHeight, status.NodeHeightKnown
+		}),
+		WithMempoolRefreshStatus(func() MempoolRefreshStatus {
+			refresh := sc.Status().MempoolRefresh
+			return MempoolRefreshStatus{Ready: refresh.Ready, EventEpoch: refresh.EventEpoch, Height: refresh.Height, Hash: refresh.Hash}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- sc.Run(runCtx) }()
+
+	health := func() map[string]any {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("health status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	waitForHealth := func(ready bool) map[string]any {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			select {
+			case err := <-runDone:
+				t.Fatalf("scanner exited: %v", err)
+			default:
+			}
+			body := health()
+			if body["ready"] == ready {
+				return body
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("health never reached ready=%v: %v", ready, body)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	noteStatus := func() int {
+		t.Helper()
+		payload, _ := json.Marshal(apiWalletNoteStatusRequest{NoteIDs: []string{noteTxID + ":0"}})
+		req := httptest.NewRequest(http.MethodPost, "/v1/wallets/hot/notes/status", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rr, req)
+		return rr.Code
+	}
+	assertNoRollback := func() {
+		t.Helper()
+		tip, ok, err := st.Tip(ctx)
+		if err != nil || !ok || tip.Height != 10 || tip.Hash != tipHash {
+			t.Fatalf("store tip=%+v ok=%v err=%v want 10/%s", tip, ok, err, tipHash)
+		}
+		evs, _, err := st.ListWalletEvents(ctx, "hot", 0, 100, store.EventFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(evs) != 0 {
+			t.Fatalf("wallet events=%+v want none", evs)
+		}
+		if after, err := st.EventEpoch(ctx); err != nil || after != epoch {
+			t.Fatalf("event_epoch=%q err=%v want %q", after, err, epoch)
+		}
+	}
+
+	before := waitForHealth(true)
+	if before["node_height"] != float64(10) || noteStatus() != http.StatusOK {
+		t.Fatalf("initial health=%v", before)
+	}
+
+	fake.setCatchingUp(true)
+	waitForHealth(false)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		fake.mu.Lock()
+		calls := fake.catchUpCalls
+		fake.mu.Unlock()
+		if calls >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("scanner polled the catching-up node %d times", calls)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	body := health()
+	if body["status"] != "degraded" || body["ready"] != false || body["pending_spends_ready"] != false || body["event_epoch"] != epoch {
+		t.Fatalf("catch-up health=%v", body)
+	}
+	if _, ok := body["node_height"]; ok {
+		t.Fatalf("catch-up health reported node_height below the scanner tip: %v", body)
+	}
+	if code := noteStatus(); code != http.StatusServiceUnavailable {
+		t.Fatalf("notes/status during catch-up=%d want 503", code)
+	}
+	assertNoRollback()
+
+	fake.setCatchingUp(false)
+	after := waitForHealth(true)
+	if after["status"] != "ok" || after["node_height"] != float64(10) || after["event_epoch"] != epoch {
+		t.Fatalf("recovered health=%v", after)
+	}
+	if code := noteStatus(); code != http.StatusOK {
+		t.Fatalf("notes/status after catch-up=%d want 200", code)
+	}
+	assertNoRollback()
+	fake.mu.Lock()
+	chainInfoCalls := fake.chainInfoCalls
+	fake.mu.Unlock()
+	if chainInfoCalls == 0 {
+		t.Fatal("catch-up guard never queried getblockchaininfo")
 	}
 
 	cancel()
