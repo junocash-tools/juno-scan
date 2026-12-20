@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.5.2 (unreleased)
+
+- Keep the scanner running across transient `junocashd` outages and restarts. `Scanner.Run` now retries `scanOnce` with bounded exponential backoff (250 ms, or the poll interval if shorter, doubling to a 5 s cap) when an RPC call fails with daemon warmup (`-28`), HTTP `429`/`5xx`, or a transport failure (connection refused/reset, broken pipe, EOF, DNS, per-call timeout). Backoff waits only on its timer and shutdown, never on ZMQ `hashblock` notifications or the poll ticker. Each failure and the first recovery are logged.
+- Everything else still stops the scanner: shutdown, all store/DB errors (including network-shaped Postgres/MySQL failures), HTTP `400`/`401`/`403`/`404`, non-warmup RPC errors, malformed RPC URLs, and data-integrity or FFI errors.
+- Fail closed during an outage: on a transient RPC failure the scanner clears its known node height and mempool refresh, so `GET /v1/health` reports `status: "degraded"`, `ready: false`, `pending_spends_ready: false` without stale `node_height`/`scanner_lag`, and `POST /v1/wallets/{id}/notes/status` returns `503`. Both recover on the first successful scan. `event_epoch` does not rotate on `junocashd` restarts; it still rotates once per `juno-scan` process start.
+- No migrations, API/CLI changes or `juno-sdk-go` changes.
+
 ## v1.5.1 (2026-12-14)
 
 - Require Go 1.26.12 (`go 1.26.12` in `go.mod`; release image builder `golang:1.26.12-bookworm`). Official `golang:*` images run with `GOTOOLCHAIN=local`, so downstream source builds need a Go 1.26.12+ builder image.

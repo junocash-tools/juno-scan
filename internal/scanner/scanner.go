@@ -35,6 +35,20 @@ type Scanner struct {
 	nodeHeight      int64
 	nodeHeightKnown bool
 	mempoolRefresh  MempoolRefreshStatus
+
+	// Transient RPC retry tuning; zero values use the defaults. Unexported so
+	// only tests can shorten them.
+	retryInitialBackoff time.Duration
+	retryMaxBackoff     time.Duration
+	retryLogf           func(format string, args ...any)
+}
+
+func (s *Scanner) logRetryf(format string, args ...any) {
+	if s.retryLogf != nil {
+		s.retryLogf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
 }
 
 type MempoolRefreshStatus struct {
@@ -154,12 +168,41 @@ func (s *Scanner) Run(ctx context.Context) error {
 		}()
 	}
 
+	return s.run(ctx, zmqNotify)
+}
+
+func (s *Scanner) run(ctx context.Context, zmqNotify <-chan struct{}) error {
 	ticker := time.NewTicker(s.pollInterval)
 	defer ticker.Stop()
 
+	initialBackoff, maxBackoff := s.rpcRetryBackoffBounds()
+	backoff := initialBackoff
+	transientFailures := 0
 	for {
 		if err := s.scanOnce(ctx); err != nil {
-			return err
+			if !isTransientRPCError(ctx, err) {
+				return err
+			}
+			transientFailures++
+			s.clearRPCReadiness()
+			delay := backoff
+			backoff = nextRPCRetryBackoff(backoff, maxBackoff)
+			s.logRetryf("scanner: transient junocashd rpc failure (consecutive=%d, retry_in=%s): %v", transientFailures, delay, err)
+			// Wait only on the backoff timer and shutdown: buffered ZMQ
+			// notifications or a short poll ticker must not defeat backoff.
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		if transientFailures > 0 {
+			s.logRetryf("scanner: junocashd rpc recovered after %d transient failure(s)", transientFailures)
+			transientFailures = 0
+			backoff = initialBackoff
 		}
 		select {
 		case <-ctx.Done():
@@ -184,7 +227,7 @@ func (s *Scanner) scanOnce(ctx context.Context) error {
 
 		chainHeight, err := s.rpc.GetBlockCount(ctx)
 		if err != nil {
-			return fmt.Errorf("scanner: getblockcount: %w", err)
+			return wrapRPCError(err, "scanner: getblockcount")
 		}
 		s.recordNodeHeight(chainHeight)
 		if ok {
@@ -208,12 +251,12 @@ func (s *Scanner) scanOnce(ctx context.Context) error {
 
 		nextHash, err := s.rpc.GetBlockHash(ctx, nextHeight)
 		if err != nil {
-			return fmt.Errorf("scanner: getblockhash(%d): %w", nextHeight, err)
+			return wrapRPCError(err, "scanner: getblockhash(%d)", nextHeight)
 		}
 
 		var blk blockVerbose2
 		if err := s.rpc.Call(ctx, "getblock", []any{nextHash, 2}, &blk); err != nil {
-			return fmt.Errorf("scanner: getblock(%d): %w", nextHeight, err)
+			return wrapRPCError(err, "scanner: getblock(%d)", nextHeight)
 		}
 		if blk.Height != nextHeight {
 			return fmt.Errorf("scanner: daemon returned unexpected height: got %d want %d", blk.Height, nextHeight)
@@ -242,7 +285,7 @@ func (s *Scanner) reconcileCanonicalTip(ctx context.Context, tip store.BlockTip,
 	} else {
 		daemonTipHash, err := s.rpc.GetBlockHash(ctx, tip.Height)
 		if err != nil {
-			return false, fmt.Errorf("scanner: getblockhash(%d) for canonical tip: %w", tip.Height, err)
+			return false, wrapRPCError(err, "scanner: getblockhash(%d) for canonical tip", tip.Height)
 		}
 		if daemonTipHash == tip.Hash {
 			return false, nil
@@ -275,7 +318,7 @@ func (s *Scanner) updatePendingSpends(ctx context.Context, chainHeight int64) er
 
 	var mempoolSnapshot []string
 	if err := s.rpc.Call(ctx, "getrawmempool", nil, &mempoolSnapshot); err != nil {
-		return fmt.Errorf("scanner: getrawmempool: %w", err)
+		return wrapRPCError(err, "scanner: getrawmempool")
 	}
 
 	type rawTx struct {
@@ -329,7 +372,7 @@ func (s *Scanner) updatePendingSpends(ctx context.Context, chainHeight int64) er
 				if errors.As(err, &rpcErr) && rpcErr.Code == -5 {
 					var revalidatedSnapshot []string
 					if revalidateErr := s.rpc.Call(ctx, "getrawmempool", nil, &revalidatedSnapshot); revalidateErr != nil {
-						return fmt.Errorf("scanner: revalidate mempool after getrawtransaction(%s) -5: %w", txid, revalidateErr)
+						return wrapRPCError(revalidateErr, "scanner: revalidate mempool after getrawtransaction(%s) -5", txid)
 					}
 					_, revalidatedMempool, validateErr := validateMempoolTxIDs(revalidatedSnapshot)
 					if validateErr != nil {
@@ -342,7 +385,7 @@ func (s *Scanner) updatePendingSpends(ctx context.Context, chainHeight int64) er
 					retrySnapshot = true
 					break
 				}
-				return fmt.Errorf("scanner: getrawtransaction(%s): %w", txid, err)
+				return wrapRPCError(err, "scanner: getrawtransaction(%s)", txid)
 			}
 
 			nfs := make([]string, 0, len(tx.Orchard.Actions))
@@ -678,7 +721,7 @@ func (s *Scanner) findCommonAncestor(ctx context.Context, fromHeight int64) (int
 		}
 		chainHash, err := s.rpc.GetBlockHash(ctx, h)
 		if err != nil {
-			return 0, fmt.Errorf("scanner: getblockhash(%d) while finding common ancestor: %w", h, err)
+			return 0, wrapRPCError(err, "scanner: getblockhash(%d) while finding common ancestor", h)
 		}
 		if chainHash == dbHash {
 			return h, nil
